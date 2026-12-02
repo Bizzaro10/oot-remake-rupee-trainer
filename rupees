@@ -1,0 +1,283 @@
+#!/usr/bin/env python3
+"""Set Link's rupees in Longshot (Ocarina of Time remake) and start the game.
+
+Longshot's progress.sav is a table of 8-byte entries: a 32-bit little-endian
+key (a hash of a game-data flag) and a 32-bit value.  The rupee counter is the
+Int flag "PlayerStatus.CurrentRupee", hash 0xa77921d7; its value sits inline at
+entry_offset + 4.
+
+The game keeps six rotating autosave slots per profile and loads the newest, so
+every slot is patched and each file's mtime is preserved (the newest stays the
+newest).  The committed save is the one to edit: on start the game copies
+save/<uid> to save-work/<uid> and only publishes back on a save, so it must not
+be running when the files are written.
+
+Usage:
+    longshot-rupees                     patch to 200, then start the game
+    longshot-rupees --value 500         another value (0..999)
+    longshot-rupees --patch-only        only patch, do not start the game
+    longshot-rupees --list              show the values, change nothing
+    longshot-rupees --launcher PATH     start this launcher instead
+    longshot-rupees --game DIR          game folder (default /mnt/game/v3.0.0-rc.3)
+
+If a game instance is using this save folder nothing is written.  Backups of
+every file changed are kept under
+~/.local/share/longshot/save-backup/manual-rupees-<time>/ (the newest ten
+backups are kept).
+"""
+import argparse
+import datetime
+import glob
+import os
+import re
+import shutil
+import stat
+import struct
+import subprocess
+import sys
+
+RUPEE_HASH = 0xA77921D7
+DEFAULT_VALUE = 1000
+GAME_DIR = "/mnt/game/v3.0.0-rc.3"
+DATA = os.environ.get("XDG_DATA_HOME") or os.path.expanduser("~/.local/share")
+USER_ROOT = os.path.join(DATA, "longshot")
+SAVE_ROOT = os.path.join(USER_ROOT, "save")
+WORK_ROOT = os.path.join(USER_ROOT, "save-work")
+BACKUP_ROOT = os.path.join(USER_ROOT, "save-backup")
+KEEP_BACKUPS = 10
+SLOT = re.compile(r"slot_\d{2,3}$")
+
+
+def _proc_args(pid):
+    try:
+        with open("/proc/%s/cmdline" % pid, "rb") as f:
+            return f.read().split(b"\0")
+    except OSError:
+        return None
+
+
+def _proc_comm(pid):
+    try:
+        with open("/proc/%s/comm" % pid, "r", encoding="utf-8", errors="replace") as f:
+            return f.read().strip()
+    except OSError:
+        return ""
+
+
+def live_save_in_use():
+    """True when a longshot process is using this data root's save folder.
+
+    The game mounts save/<uid> by copying it to save-work/<uid> at startup, so
+    editing while it runs would be lost (or raced).  Processes given their own
+    --user folder (tests, other profiles) do not touch this save.
+    """
+    try:
+        pids = [n for n in os.listdir("/proc") if n.isdigit()]
+    except OSError:
+        pids = []
+    for pid in pids:
+        comm = _proc_comm(pid)
+        if comm not in ("longshot", "longshot.real"):
+            continue
+        argv = _proc_args(pid)
+        if argv is None:
+            continue
+        user = None
+        for i, arg in enumerate(argv):
+            if arg == b"--user" and i + 1 < len(argv):
+                user = os.fsdecode(argv[i + 1])
+            elif arg.startswith(b"--user="):
+                user = os.fsdecode(arg.split(b"=", 1)[1])
+        if user is None:
+            return True
+        try:
+            if os.path.realpath(os.path.join(user, "save")) == os.path.realpath(SAVE_ROOT):
+                return True
+        except OSError:
+            pass
+    # no /proc (non-Linux): fall back to a process name check
+    if not pids:
+        try:
+            return subprocess.run(["pgrep", "-x", "longshot"], stdout=subprocess.DEVNULL,
+                                  stderr=subprocess.DEVNULL).returncode == 0
+        except FileNotFoundError:
+            return False
+    return False
+
+
+def rupee_entry(data):
+    needle = struct.pack("<I", RUPEE_HASH)
+    hits, i = [], data.find(needle)
+    while i >= 0:
+        if i % 8 == 0 and i + 8 <= len(data):
+            hits.append(i)
+        i = data.find(needle, i + 1)
+    return hits
+
+
+def profiles():
+    try:
+        names = sorted(os.listdir(SAVE_ROOT))
+    except OSError:
+        return []
+    return [os.path.join(SAVE_ROOT, n) for n in names
+            if os.path.isdir(os.path.join(SAVE_ROOT, n)) and not n.startswith(".")]
+
+
+def slots(profile):
+    out = []
+    try:
+        names = sorted(os.listdir(profile))
+    except OSError:
+        return out
+    for name in names:
+        path = os.path.join(profile, name, "progress.sav")
+        if SLOT.fullmatch(name) and os.path.isfile(path):
+            out.append((name, path))
+    return out
+
+
+def read_value(path):
+    data = open(path, "rb").read()
+    if data[:4] != b"\x04\x03\x02\x01":
+        return None
+    hits = rupee_entry(data)
+    if len(hits) != 1:
+        return None
+    return struct.unpack_from("<I", data, hits[0] + 4)[0]
+
+
+def patch(path, value, backup_dir):
+    st = os.stat(path)
+    data = bytearray(open(path, "rb").read())
+    if data[:4] != b"\x04\x03\x02\x01":
+        raise ValueError("not the expected save layout")
+    hits = rupee_entry(data)
+    if len(hits) != 1:
+        raise ValueError("expected one rupee entry, found %d" % len(hits))
+    old = struct.unpack_from("<I", data, hits[0] + 4)[0]
+    if old == value:
+        return old, hits[0], False
+    os.makedirs(backup_dir, exist_ok=True)
+    backup = os.path.join(backup_dir, os.path.basename(os.path.dirname(path)) + "-progress.sav")
+    shutil.copy2(path, backup)
+    struct.pack_into("<I", data, hits[0] + 4, value)
+    tmp = path + ".rupees-tmp"
+    with open(tmp, "wb") as f:
+        f.write(data)
+        f.flush()
+        os.fsync(f.fileno())
+    os.chmod(tmp, stat.S_IMODE(st.st_mode))
+    os.replace(tmp, path)
+    # The newest save slot is chosen by mtime; keep it that way.
+    os.utime(path, ns=(st.st_atime_ns, st.st_mtime_ns))
+    return old, hits[0], True
+
+
+def prune_backups():
+    try:
+        dirs = sorted(glob.glob(os.path.join(BACKUP_ROOT, "manual-rupees-*")))
+    except OSError:
+        return
+    for old in dirs[:-KEEP_BACKUPS]:
+        shutil.rmtree(old, ignore_errors=True)
+
+
+def launcher_from_game(game):
+    version = os.path.join(game, "longshot_version.txt")
+    try:
+        for line in open(version, encoding="utf-8", errors="replace"):
+            if line.startswith("builder="):
+                path = line.split("=", 1)[1].strip()
+                if path and os.access(path, os.X_OK):
+                    return path
+    except OSError:
+        pass
+    candidates = sorted(glob.glob(os.path.expanduser("~/Downloads/LongshotLauncher*.AppImage")) +
+                        glob.glob("/mnt/game/LongshotLauncher*.AppImage"), key=os.path.getmtime)
+    if candidates:
+        return candidates[-1]
+    path = os.path.join(game, "longshot")
+    if os.access(path, os.X_OK):
+        return path
+    return None
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--value", "-v", type=int, default=DEFAULT_VALUE)
+    ap.add_argument("--patch-only", action="store_true")
+    ap.add_argument("--list", action="store_true")
+    ap.add_argument("--launcher")
+    ap.add_argument("--game", default=GAME_DIR)
+    args = ap.parse_args()
+
+    if not 0 <= args.value <= 9999:
+        raise SystemExit("value must be 0..999 (the rupee counter is three digits)")
+
+    if not os.path.isdir(SAVE_ROOT):
+        print("no Longshot save folder at %s" % SAVE_ROOT, file=sys.stderr)
+        return 1
+
+    running = live_save_in_use()
+    if running and not args.list:
+        print("Longshot is running with this save: close the game first "
+              "(its save is only written on exit).", file=sys.stderr)
+
+    changed = 0
+    stamp = datetime.datetime.now().strftime("%Y%m%d-%H%M%S")
+    for profile in profiles():
+        uid = os.path.basename(profile)
+        journals = [os.path.join(WORK_ROOT, uid + ".journal"),
+                    os.path.join(WORK_ROOT, uid + ".journal.tmp")]
+        if any(os.path.lexists(p) for p in journals):
+            print("%s: a save commit is waiting (%s.journal): skipped" % (uid, uid))
+            continue
+        for name, path in slots(profile):
+            try:
+                old = read_value(path)
+            except OSError as e:
+                print("%s/%s: %s" % (uid, name, e))
+                continue
+            if old is None:
+                print("%s/%s: not the expected save layout: skipped" % (uid, name))
+                continue
+            if args.list:
+                print("%s/%s: rupees %d" % (uid, name, old))
+                continue
+            if running:
+                continue
+            backup = os.path.join(BACKUP_ROOT, "manual-rupees-" + stamp, uid)
+            try:
+                was, at, wrote = patch(path, args.value, backup)
+            except (OSError, ValueError) as e:
+                print("%s/%s: %s" % (uid, name, e))
+                continue
+            if wrote:
+                print("%s/%s: rupees %d -> %d (entry 0x%x)" % (uid, name, was, args.value, at))
+                changed += 1
+            else:
+                print("%s/%s: rupees already %d" % (uid, name, old))
+    if args.list:
+        return 0
+    if running:
+        return 0
+
+    prune_backups()
+    if changed:
+        print("%d file(s) patched; backups in %s"
+              % (changed, os.path.join(BACKUP_ROOT, "manual-rupees-" + stamp)))
+    else:
+        print("nothing changed")
+    if args.patch_only:
+        return 0
+
+    launcher = args.launcher or os.environ.get("LONGSHOT_LAUNCHER") or launcher_from_game(args.game)
+    if not launcher:
+        print("could not find the Longshot launcher; give --launcher PATH", file=sys.stderr)
+        return 1
+    os.execv(launcher, [launcher])
+
+
+if __name__ == "__main__":
+    sys.exit(main())
